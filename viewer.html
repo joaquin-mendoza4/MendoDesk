@@ -2,6 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AnyMendo – Visor remoto</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -41,8 +42,34 @@
   #bar button:hover { background: #3a3f47; }
   #bar .spacer { flex: 1; }
 
-  #stage { position: absolute; inset: 0; display: none; cursor: crosshair; }
+  #stage { position: absolute; inset: 0; display: none; overflow: hidden; cursor: crosshair;
+           touch-action: none; user-select: none;
+           -webkit-user-select: none; -webkit-touch-callout: none; }
   #screen { position: absolute; image-rendering: auto; }
+
+  /* Teclado en pantalla (solo equipos táctiles) */
+  #kbBtn {
+    position: absolute; right: 12px; bottom: 12px; z-index: 6; display: none;
+    width: 48px; height: 48px; border-radius: 24px; border: 1px solid #3a3f47;
+    background: rgba(42,46,54,.85); color: #fff; font-size: 24px;
+    touch-action: manipulation;
+  }
+  @media (any-pointer: coarse) { body.connected #kbBtn { display: block; } }
+  #keyRow {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 46px; z-index: 6;
+    display: none; gap: 5px; padding: 5px; background: #14161a;
+  }
+  @media (any-pointer: coarse) { body.connected.typing #keyRow { display: flex; } }
+  #keyRow button {
+    flex: 1; min-width: 0; padding: 0; border-radius: 6px; border: 1px solid #3a3f47;
+    background: #2a2e36; color: #ddd; font-size: 14px; touch-action: manipulation;
+  }
+  #keyRow button[aria-pressed="true"] { background: #2f7bd9; color: #fff; }
+  /* Invisible pero enfocable; 16px evita el zoom automático de iOS. */
+  #kbInput {
+    position: fixed; top: 0; left: 0; width: 1px; height: 1px; opacity: 0;
+    border: 0; resize: none; font-size: 16px; pointer-events: none;
+  }
 </style>
 </head>
 <body>
@@ -65,6 +92,19 @@
 
 <div id="stage"><canvas id="screen"></canvas></div>
 
+<button id="kbBtn" aria-label="Mostrar u ocultar teclado">⌨</button>
+<div id="keyRow">
+  <button data-key="Escape">Esc</button>
+  <button data-key="Tab">Tab</button>
+  <button id="ctrlBtn" aria-pressed="false">Ctrl</button>
+  <button data-key="ArrowLeft" aria-label="Izquierda">←</button>
+  <button data-key="ArrowUp" aria-label="Arriba">↑</button>
+  <button data-key="ArrowDown" aria-label="Abajo">↓</button>
+  <button data-key="ArrowRight" aria-label="Derecha">→</button>
+</div>
+<textarea id="kbInput" tabindex="-1" aria-label="Teclado remoto" autocapitalize="off"
+          autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+
 <script>
 (() => {
   const login = document.getElementById('login');
@@ -81,6 +121,7 @@
   let frames = 0;
   let wheelAccX = 0, wheelAccY = 0;
   let lastMove = 0;
+  let zoom = 1, panX = 0, panY = 0; // zoom táctil y esquina de la imagen
 
   function send(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
@@ -89,12 +130,15 @@
   function layout() {
     if (!remoteW) return;
     const cw = stage.clientWidth, ch = stage.clientHeight;
-    const scale = Math.min(cw / remoteW, ch / remoteH);
+    const scale = Math.min(cw / remoteW, ch / remoteH) * zoom;
     const w = remoteW * scale, h = remoteH * scale;
+    // Centrada si entra; si no, sin dejar huecos en los bordes.
+    panX = w <= cw ? (cw - w) / 2 : Math.min(0, Math.max(cw - w, panX));
+    panY = h <= ch ? (ch - h) / 2 : Math.min(0, Math.max(ch - h, panY));
     canvas.style.width = w + 'px';
     canvas.style.height = h + 'px';
-    canvas.style.left = ((cw - w) / 2) + 'px';
-    canvas.style.top = ((ch - h) / 2) + 'px';
+    canvas.style.left = panX + 'px';
+    canvas.style.top = panY + 'px';
   }
   window.addEventListener('resize', layout);
 
@@ -118,8 +162,10 @@
         const msg = JSON.parse(ev.data);
         if (msg.type === 'ok') {
           remoteW = msg.w; remoteH = msg.h;
+          zoom = 1;
           canvas.width = remoteW; canvas.height = remoteH;
           connected = true;
+          document.body.classList.add('connected');
           login.style.display = 'none';
           stage.style.display = 'block';
           bar.style.display = 'flex';
@@ -141,6 +187,9 @@
     ws.onclose = () => {
       if (connected) {
         connected = false;
+        document.body.classList.remove('connected');
+        kbInput.blur();
+        setCtrl(false);
         stage.style.display = 'none';
         bar.style.display = 'none';
         login.style.display = 'flex';
@@ -201,15 +250,239 @@
     }
   }, { passive: false });
 
+  // ---- gestos táctiles ----
+  // Un dedo: tocar = clic, mantener = clic derecho, arrastrar = mover la vista
+  // con zoom. Dos dedos: arrastrar = scroll, pellizcar = zoom.
+  let gesture = null; // { mode, x, y, ... }
+  let lastTap = { time: 0, x: 0, y: 0 };
+
+  function clickAt(x, y, button) {
+    const p = toRemote({ clientX: x, clientY: y });
+    send({ t: 'mv', x: p.x, y: p.y });
+    send({ t: 'md', b: button });
+    send({ t: 'mu', b: button });
+    kbReset(); // el cursor pudo cambiar de lugar
+  }
+
+  function twoFingers(e) {
+    const [a, b] = e.touches;
+    return {
+      x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+      dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    };
+  }
+
+  function endGesture() {
+    if (gesture) clearTimeout(gesture.timer);
+    gesture = null;
+  }
+
+  stage.addEventListener('touchstart', (e) => {
+    if (!connected) return;
+    e.preventDefault(); // sin mouse emulado y sin perder el foco del teclado
+    if (e.touches.length === 1) {
+      endGesture();
+      const { clientX: x, clientY: y } = e.touches[0];
+      const g = gesture = { mode: 'tap', x, y };
+      g.timer = setTimeout(() => {
+        g.mode = 'done';
+        clickAt(g.x, g.y, 2);
+        if (navigator.vibrate) navigator.vibrate(30);
+      }, 500);
+    } else if (e.touches.length === 2) {
+      endGesture();
+      gesture = { mode: 'two', ...twoFingers(e) };
+    } else {
+      endGesture();
+    }
+  }, { passive: false });
+
+  stage.addEventListener('touchmove', (e) => {
+    if (!connected) return;
+    e.preventDefault();
+    const g = gesture;
+    if (!g) return;
+    if (e.touches.length === 1 && (g.mode === 'tap' || g.mode === 'pan')) {
+      const { clientX: x, clientY: y } = e.touches[0];
+      if (g.mode === 'tap') {
+        if (Math.hypot(x - g.x, y - g.y) < 10) return;
+        clearTimeout(g.timer);
+        g.mode = 'pan';
+      }
+      panX += x - g.x; panY += y - g.y;
+      g.x = x; g.y = y;
+      layout();
+    } else if (e.touches.length === 2) {
+      const n = twoFingers(e);
+      if (g.mode === 'two') { // decidir recién cuando el movimiento es claro
+        const pinch = Math.abs(n.dist - g.dist);
+        const move = Math.hypot(n.x - g.x, n.y - g.y);
+        if (Math.max(pinch, move) < 12) return;
+        g.mode = pinch > move ? 'zoom' : 'scroll';
+        if (g.mode === 'scroll') {
+          const p = toRemote({ clientX: g.x, clientY: g.y });
+          send({ t: 'mv', x: p.x, y: p.y });
+        }
+      }
+      if (g.mode === 'zoom') {
+        const next = Math.min(6, Math.max(1, zoom * n.dist / Math.max(1, g.dist)));
+        // El punto entre los dedos queda fijo bajo ellos.
+        panX = n.x - (g.x - panX) * next / zoom;
+        panY = n.y - (g.y - panY) * next / zoom;
+        zoom = next;
+        Object.assign(g, n);
+        layout();
+      } else if (g.mode === 'scroll') {
+        const dx = Math.trunc((n.x - g.x) / 30), dy = Math.trunc((n.y - g.y) / 30);
+        if (dx || dy) {
+          g.x += dx * 30; g.y += dy * 30;
+          send({ t: 'wh', dx: -dx, dy });
+        }
+      }
+    }
+  }, { passive: false });
+
+  stage.addEventListener('touchend', (e) => {
+    if (!connected) return;
+    e.preventDefault();
+    if (gesture && gesture.mode === 'tap') {
+      let { x, y } = gesture;
+      const now = performance.now();
+      // Doble toque: repetir el punto exacto para que Windows lo tome como doble clic.
+      if (now - lastTap.time < 400 && Math.hypot(x - lastTap.x, y - lastTap.y) < 25) {
+        x = lastTap.x; y = lastTap.y;
+      }
+      lastTap = { time: now, x, y };
+      clickAt(x, y, 0);
+    }
+    endGesture();
+  }, { passive: false });
+  stage.addEventListener('touchcancel', endGesture);
+
+  // ---- teclado en pantalla (celular / tablet) ----
+  // Los teclados táctiles no informan qué tecla se tocó: solo modifican el
+  // texto. Comparamos el texto anterior con el nuevo y mandamos la diferencia,
+  // lo que también cubre acentos, autocorrector y texto predictivo.
+  const kbBtn = document.getElementById('kbBtn');
+  const kbInput = document.getElementById('kbInput');
+  const KB_PAD = ' '.repeat(50); // relleno para que Backspace siempre borre algo
+  let kbPrev = KB_PAD;
+  let kbHeightBefore = 0;
+
+  function kbReset() {
+    kbInput.value = kbPrev = KB_PAD;
+    kbInput.setSelectionRange(KB_PAD.length, KB_PAD.length);
+  }
+
+  const ctrlBtn = document.getElementById('ctrlBtn');
+  let ctrlArmed = false; // Ctrl se aplica solo a la próxima tecla
+
+  function setCtrl(on) {
+    ctrlArmed = on;
+    ctrlBtn.setAttribute('aria-pressed', on);
+  }
+
+  function tapKey(k) {
+    const ctrl = ctrlArmed;
+    if (ctrl) {
+      setCtrl(false);
+      k = k.length === 1 ? k.toLowerCase() : k;
+      send({ t: 'kd', k: 'Control' });
+    }
+    // Los emojis van en dos mitades UTF-16: Windows no los acepta enteros.
+    for (const part of k.codePointAt(0) > 0xFFFF ? k.split('') : [k]) {
+      send({ t: 'kd', k: part });
+      send({ t: 'ku', k: part });
+    }
+    if (ctrl) send({ t: 'ku', k: 'Control' });
+  }
+
+  function visibleHeight() {
+    const vv = window.visualViewport;
+    return vv ? Math.round(vv.height * vv.scale) : window.innerHeight;
+  }
+
+  function kbSync(e) {
+    const before = Array.from(kbPrev), after = Array.from(kbInput.value);
+    let same = 0;
+    while (same < before.length && same < after.length &&
+           before[same] === after[same]) same++;
+    kbPrev = kbInput.value;
+    const wasCtrl = ctrlArmed && (same < before.length || same < after.length);
+    if (connected) {
+      for (let i = same; i < before.length; i++) tapKey('Backspace');
+      for (const ch of after.slice(same)) tapKey(ch === '\n' ? 'Enter' : ch);
+    }
+    // Un atajo no escribe texto: olvidarlo para que el autocorrector no lo toque.
+    // Si no, evitar cambiar el texto en plena composición: confunde al teclado.
+    if (wasCtrl || (!e.isComposing && (after.length < 20 || after.length > 300))) kbReset();
+  }
+  kbInput.addEventListener('input', kbSync);
+  kbInput.addEventListener('compositionend', kbSync);
+
+  // Que el botón no le saque el foco al campo de texto.
+  kbBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  kbBtn.addEventListener('click', () => {
+    const focused = document.activeElement === kbInput;
+    if (focused && visibleHeight() < kbHeightBefore - 100) {
+      kbInput.blur();
+      return;
+    }
+    // Si el teclado se cerró con "atrás", el campo sigue enfocado.
+    if (focused) kbInput.blur();
+    kbHeightBefore = visibleHeight();
+    kbReset();
+    kbInput.focus({ preventScroll: true });
+  });
+
+  const keyRow = document.getElementById('keyRow');
+  keyRow.addEventListener('mousedown', (e) => e.preventDefault());
+  keyRow.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn === ctrlBtn) { setCtrl(!ctrlArmed); return; }
+    tapKey(btn.dataset.key);
+    kbReset(); // el cursor pudo cambiar de lugar
+  });
+
+  // Mantener la imagen y los botones por encima del teclado.
+  function placeControls() {
+    const hidden = Math.max(0, document.documentElement.clientHeight - visibleHeight());
+    keyRow.style.bottom = hidden + 'px';
+    const used = hidden + keyRow.offsetHeight; // 0 si la fila está oculta
+    stage.style.bottom = used + 'px';
+    kbBtn.style.bottom = (used + 12) + 'px';
+    layout();
+  }
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', placeControls);
+  }
+  kbInput.addEventListener('focus', () => {
+    document.body.classList.add('typing');
+    placeControls();
+  });
+  kbInput.addEventListener('blur', () => {
+    document.body.classList.remove('typing');
+    setCtrl(false);
+    placeControls();
+  });
+
+  // Teclas que ya llegan como texto por kbInput: no mandarlas dos veces.
+  function handledByKbInput(e) {
+    if (e.target !== kbInput || e.ctrlKey || e.altKey || e.metaKey) return false;
+    return e.isComposing || e.key.length === 1 ||
+      ['Backspace', 'Enter', 'Shift', 'Unidentified', 'Process', 'Dead'].includes(e.key);
+  }
+
   // ---- teclado ----
   window.addEventListener('keydown', (e) => {
-    if (!connected) return;
+    if (!connected || handledByKbInput(e)) return;
     e.preventDefault();
     if (e.repeat) return; // el repeat lo genera el equipo remoto
     send({ t: 'kd', k: e.key });
   });
   window.addEventListener('keyup', (e) => {
-    if (!connected) return;
+    if (!connected || handledByKbInput(e)) return;
     e.preventDefault();
     send({ t: 'ku', k: e.key });
   });

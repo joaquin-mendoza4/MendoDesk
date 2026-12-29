@@ -29,6 +29,11 @@ pantalla de tu notebook desde tu PC usando solo el navegador.
    - La barra superior aparece al acercar el mouse al borde de arriba:
      pantalla completa, desconectar y FPS.
 
+**Desde el celular:** tocar = clic, mantener apretado = clic derecho, arrastrar
+con dos dedos = scroll, pellizcar = zoom (con zoom, un dedo mueve la vista).
+El botón **⌨** abre el teclado con una fila extra: Esc, Tab, Ctrl y flechas.
+Ctrl se aplica a la próxima tecla.
+
 > La primera vez que inicies el servidor, Windows puede preguntar si permitís
 > el acceso de red para Python: aceptá en **redes privadas**.
 
